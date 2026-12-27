@@ -18,12 +18,15 @@ builds the two libraries.
 Both libraries are git submodules of this repository, pinned to those commits: clone
 with `git clone --recursive`, or run `git submodule update --init` in a clone.
 
+- **libkaihen**, for the plugin only. ounce-devkit installs it.
+
 ## Build
 
 ```
 export DEVKITPRO=/opt/devkitpro
 make -f wolf.mk        # wolfCrypt + wolfSSH -> libwolf/lib/libwolf.a
 make                   # sshd.nro
+make -f plugin.mk      # sshd.nso, the kaiHEN plugin
 ```
 
 The settings build plain-C crypto (`WOLFSSL_NO_ASM`). They keep big temporaries off

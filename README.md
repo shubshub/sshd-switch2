@@ -43,6 +43,28 @@ Host key SHA256:…
 If it says `No sdmc:/switch/sshd/authorized_keys yet`, step 3 didn't take; nobody can
 log in until it does. Press **+** on the controller to quit.
 
+## Or run it all the time, as a plugin
+
+`sshd.nso` is the same server as a kaiHEN plugin. It starts with the console and keeps
+running in the HOME Menu and in games, so you can copy files and read logs without
+opening sshd first.
+
+1. Do steps 2 and 3 of the install above: the plugin uses the same `authorized_keys` and
+   host key.
+2. Copy `sshd.nso` to `sdmc:/kaihen/plugins/`.
+3. Restart the console and start kaiHEN again. `sdmc:/kaihen/plugin-status.txt` should
+   then list `sshd: running`, and `sdmc:/switch/sshd/sshd-plugin.log` says what it is
+   doing.
+
+- **`launch` does not work in the plugin.** It has a process of its own, and homebrew
+  starts in the game's. The sshd app still does it: with the plugin running, the app
+  listens on port **2223**.
+- **It takes about 5 MB of memory** for as long as the console is on, games included.
+- **SSH is always open.** Anyone with a key in `authorized_keys` can reach the SD card
+  whenever the console is awake and on the network.
+- To remove it, delete `sshd.nso` from `sdmc:/kaihen/plugins/` (or its `sshd` folder there,
+  which newer kaiHEN versions make) and restart.
+
 ## Connect
 
 ```
@@ -70,8 +92,9 @@ Paths are SD card paths: `/switch/...` is `sdmc:/switch/...`.
 |---|---|
 | `ls [dir]`, `cd [dir]`, `pwd` | browse the SD card |
 | `cat <file>` | print a file |
+| `tail [-f] <file>` | print the end of a file; `-f` keeps printing what is added, until Ctrl-C |
 | `mkdir <dir>`, `rmdir <dir>`, `rm <file>`, `mv <from> <to>` | manage files |
-| `launch <nro> [arg]` | start that homebrew when the session closes; sshd exits |
+| `launch <nro> [arg]` | start that homebrew when the session closes; sshd exits (app only) |
 | `help`, `exit` | |
 
 You can also run one command without a session, for example
@@ -89,6 +112,8 @@ finishes.
 - **Up to 4 connections at once.**
 - **It runs inside the game's process,** as all kaiHEN homebrew does. If the
   process crashes, kaiHEN takes you back to the menu.
+- **A file that an app keeps open for writing cannot be read,** by `tail` or anything else.
+  To follow your own homebrew's log, have it open the log, write and close it each time.
 - **Logs:** `sdmc:/switch/sshd/sshd.log` records each start-up step, and
   `lastload.txt` records how the last homebrew it launched ended.
 - **Security:** anyone whose key is in `authorized_keys` can read, change and delete

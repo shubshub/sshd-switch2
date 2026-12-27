@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // sshd for Switch 2 (kaiHEN): SFTP and a small built-in shell over SSH, on wolfSSH.
 // Public-key login only, from sdmc:/switch/sshd/authorized_keys.
+//
+// Built twice: sshd.nro, an app for hbmenu, and with -DPLUGIN sshd.nso, a
+// kaiHEN plugin that runs in a process of its own for as long as the console is on.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <switch.h>
@@ -25,6 +29,24 @@
 #include <wolfssh/ssh.h>
 #include <wolfssh/wolfsftp.h>
 
+#ifdef PLUGIN
+#include <kaihen/plugin.h>
+/* The plugin shares memory with the running game, so everything has a fixed,
+   small size: this heap holds the sockets, the sessions and their stacks. */
+u32 __nx_applet_type = AppletType_None;
+size_t __nx_heap_size = 0x400000;
+u32 __nx_fs_num_sessions = 3;
+void __appInit(void) {}
+void __appExit(void) {}
+#define LOG_NAME     "sshd-plugin.log"
+#define STACK_SIZE   0x20000
+#define WINDOW_SIZE  (256 * 1024)
+#else
+#define LOG_NAME     "sshd.log"
+#define STACK_SIZE   0x80000
+#define WINDOW_SIZE  0     /* DEFAULT_WINDOW_SZ */
+#endif
+
 #define PORT         2222  /* the Switch refuses homebrew ports below 1024 */
 #define MAX_SESSIONS 4
 #define CONF_DIR     "sdmc:/switch/sshd"
@@ -37,18 +59,41 @@ static volatile bool g_launch;
 static char g_next_path[1024], g_next_argv[2100];
 static WOLFSSH_CTX* g_ctx;
 
-/* ---- diagnostics: sshd.log step log, crash.txt on a CPU exception ------- */
+/* ---- diagnostics: a step log, crash.txt on a CPU exception ------------- */
 
-static FILE* g_log;
+/* Opens the log for each line: while a file is open for writing, the Switch
+   lets nobody read it, over SSH included. */
+static void log_line(const char* fmt, va_list ap) {
+    static Mutex lock;
+    mutexLock(&lock);
+    FILE* f = fopen(CONF_DIR "/" LOG_NAME, "a");
+    if (f) {
+        fprintf(f, "[%lu] ", (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000000));
+        vfprintf(f, fmt, ap);
+        fputc('\n', f);
+        fclose(f);
+    }
+    mutexUnlock(&lock);
+}
 
 static void LOG(const char* fmt, ...) {
-    if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    log_line(fmt, ap);
     va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
+}
+
+/* For the user: on the app's screen, or in the plugin's log. */
+static void say(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+#ifdef PLUGIN
+    log_line(fmt, ap);
+#else
+    vprintf(fmt, ap);
+    putchar('\n');
+#endif
+    va_end(ap);
 }
 
 u32 __nx_exception_ignoredebug = 1;
@@ -100,8 +145,10 @@ static int host_key(byte* der, word32 cap, word32* derSz, char* fp, size_t fpSz)
 
     if (wc_ecc_init(&key) || wc_InitRng(&rng)) return -1;
     if (*derSz == 0) {
-        printf("Generating host key...\n");
+        say("Generating host key...");
+#ifndef PLUGIN
         consoleUpdate(NULL);
+#endif
         int n = -1;
         if (wc_ecc_make_key_ex(&rng, 32, &key, ECC_SECP256R1) == 0)
             n = wc_EccKeyToDer(&key, der, cap);
@@ -274,6 +321,66 @@ static int cmd_cat(Sess* s, const char* path) {
     return 0;
 }
 
+/* Waits ms for input. False once the user stops a running command (Ctrl-C, q)
+   or the connection ends. An EOF does not count: `ssh -n` sends one at once. */
+static bool keep_going(Sess* s, int ms) {
+    byte b;
+    if (wolfSSH_stream_peek(s->ssh, &b, 1) <= 0) {
+        struct pollfd p = { .fd = wolfSSH_get_fd(s->ssh), .events = POLLIN };
+        int pr = poll(&p, 1, ms);
+        if (pr < 0 || (p.revents & (POLLERR | POLLNVAL))) return false;
+        if (pr > 0) {
+            int r = wolfSSH_worker(s->ssh, NULL);
+            if (r < 0 && r != WS_CHAN_RXD && r != WS_EOF && !is_transient(s->ssh, r)) return false;
+        }
+    }
+    while (wolfSSH_stream_peek(s->ssh, &b, 1) > 0) {
+        if (wolfSSH_stream_read(s->ssh, &b, 1) <= 0) return false;
+        if (b == 0x03 || b == 0x04 || b == 'q') return false;
+    }
+    return running;
+}
+
+/* Sends the last 4 KB of a file, from a line start, and with follow also what
+   is added later. The file is open only while a block is read, so that the app
+   writing it can still open it.
+   ponytail: polls twice a second; an app that opens its log in that instant can
+   still be refused, and a log the app keeps open cannot be read at all. */
+static int cmd_tail(Sess* s, const char* path, bool follow) {
+    char p[1024], buf[4096];
+    long pos = -1;
+    bool waiting = false;
+    resolve(s, path, p, sizeof(p));
+    for (;;) {
+        size_t n = 0, skip = 0;
+        FILE* f = fopen(p, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            bool first = pos < 0;
+            if (first) pos = size > (long)sizeof(buf) ? size - (long)sizeof(buf) : 0;
+            if (size < pos) pos = 0;          /* the app started its log afresh */
+            fseek(f, pos, SEEK_SET);
+            n = fread(buf, 1, sizeof(buf), f);
+            fclose(f);
+            if (first && pos > 0) {
+                char* nl = memchr(buf, '\n', n);
+                if (nl) skip = nl + 1 - buf;
+            }
+            pos += n;
+        } else if (!follow) {
+            out(s, "tail: %s: cannot open\n", p);
+            return 1;
+        } else if (pos < 0 && !waiting) {
+            out(s, "tail: %s: cannot open yet, waiting (Ctrl-C stops)\n", p);
+            waiting = true;
+        }
+        if (n > skip && !send_text(s, buf + skip, n - skip)) return 1;
+        if (!follow) return 0;
+        if (!keep_going(s, n == sizeof(buf) ? 0 : 500)) return 0;
+    }
+}
+
 /* Runs one command line. Returns the exit status, or -1 to end the session. */
 static int run_cmd(Sess* s, char* line) {
     char* argv[8];
@@ -285,8 +392,9 @@ static int run_cmd(Sess* s, char* line) {
 
     if (!strcmp(c, "exit") || !strcmp(c, "logout")) return -1;
     if (!strcmp(c, "help")) {
-        out(s, "ls [dir]  cd [dir]  pwd  cat <file>  mkdir <dir>  rmdir <dir>\n"
-               "rm <file>  mv <from> <to>  launch <nro> [arg]  exit\n"
+        out(s, "ls [dir]  cd [dir]  pwd  cat <file>  tail [-f] <file>\n"
+               "mkdir <dir>  rmdir <dir>  rm <file>  mv <from> <to>\n"
+               "launch <nro> [arg]  exit\n"
                "Paths are on the SD card. Use sftp/scp to copy files.\n");
         return 0;
     }
@@ -300,6 +408,11 @@ static int run_cmd(Sess* s, char* line) {
         return 0;
     }
     if (!strcmp(c, "launch")) {
+#ifdef PLUGIN
+        out(s, "launch: only the sshd app can do this. A plugin has its own process,\n"
+               "and homebrew starts in the game's.\n");
+        return 1;
+#endif
         if (!x) { out(s, "launch: need an .nro path\n"); return 1; }
         resolve(s, x, a, sizeof(a));
         snprintf(g_next_path, sizeof(g_next_path), "%s", a);
@@ -307,6 +420,11 @@ static int run_cmd(Sess* s, char* line) {
         g_launch = true;
         out(s, "launching %s when this session closes; sshd exits\n", a);
         return 0;
+    }
+    if (!strcmp(c, "tail")) {
+        bool follow = x && !strcmp(x, "-f");
+        if (follow) x = argc > 2 ? argv[2] : NULL;
+        if (x) return cmd_tail(s, x, follow);
     }
     if (!x) { out(s, "%s: missing argument (try help)\n", c); return 1; }
     resolve(s, x, a, sizeof(a));
@@ -441,7 +559,7 @@ static void session(Slot* slot) {
     setsockopt(slot->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
 
     if (ret == WS_SFTP_COMPLETE) {
-        printf("%s: sftp (%s)\n", slot->peer, wolfSSH_GetUsername(ssh));
+        say("%s: sftp (%s)", slot->peer, wolfSSH_GetUsername(ssh));
         wolfSSH_SFTP_SetDefaultPath(ssh, "/");
         sftp(ssh);
     } else if (ret == WS_SUCCESS) {
@@ -449,14 +567,14 @@ static void session(Slot* slot) {
         int status = 0;
         switch (wolfSSH_GetSessionType(ssh)) {
         case WOLFSSH_SESSION_SHELL:
-            printf("%s: shell (%s)\n", slot->peer, wolfSSH_GetUsername(ssh));
+            say("%s: shell (%s)", slot->peer, wolfSSH_GetUsername(ssh));
             s.tty = true;
             shell(&s);
             break;
         case WOLFSSH_SESSION_EXEC: {
             char cmd[512];
             snprintf(cmd, sizeof(cmd), "%s", wolfSSH_GetSessionCommand(ssh));
-            printf("%s: exec %s\n", slot->peer, cmd);
+            say("%s: exec %s", slot->peer, cmd);
             status = run_cmd(&s, cmd);
             break;
         }
@@ -465,7 +583,7 @@ static void session(Slot* slot) {
         }
         wolfSSH_stream_exit(ssh, status < 0 ? 0 : status);
     } else {
-        printf("%s: rejected (%s)\n", slot->peer, wolfSSH_ErrorToName(wolfSSH_get_error(ssh)));
+        say("%s: rejected (%s)", slot->peer, wolfSSH_ErrorToName(wolfSSH_get_error(ssh)));
     }
     wolfSSH_shutdown(ssh);
     wolfSSH_free(ssh);
@@ -474,7 +592,7 @@ static void session(Slot* slot) {
 static void session_thread(void* arg) {
     Slot* slot = arg;
     session(slot);
-    printf("%s: closed\n", slot->peer);
+    say("%s: closed", slot->peer);
     slot->done = true;
 }
 
@@ -491,41 +609,157 @@ static void reap(bool stop) {
     }
 }
 
-static void accept_one(int lfd) {
+/* False if the listening socket itself no longer works. */
+static bool accept_one(int lfd) {
     struct sockaddr_in a;
     socklen_t al = sizeof(a);
     int fd = accept(lfd, (struct sockaddr*)&a, &al);
-    if (fd < 0) return;
+    if (fd < 0) return false;
 
     Slot* slot = NULL;
     for (int i = 0; i < MAX_SESSIONS && !slot; i++)
         if (!slots[i].used) slot = &slots[i];
-    if (!slot) { close(fd); printf("Busy: refused a connection\n"); return; }
+    if (!slot) { close(fd); say("Busy: refused a connection"); return true; }
 
     /* ponytail: 30 s per read during login stops a silent client holding a
        slot; a slow trickle still can, fine on a home LAN. */
     struct timeval tv = { 30, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    /* A PC that sleeps or leaves the network never says goodbye: drop it after
+       about two minutes, or four of those would lock everyone out. */
+    int on = 1, idle = 60, every = 15, tries = 4;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    /* Otherwise small replies and window updates wait for the client's delayed
+       ACK, 40 ms or more each, and uploads crawl. */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
     *slot = (Slot){ .fd = fd, .used = true };
     inet_ntop(AF_INET, &a.sin_addr, slot->peer, sizeof(slot->peer));
-    if (R_FAILED(threadCreate(&slot->thread, session_thread, slot, NULL, 0x80000, 0x2C, -2)) ||
+    if (R_FAILED(threadCreate(&slot->thread, session_thread, slot, NULL, STACK_SIZE, 0x2C, -2)) ||
         R_FAILED(threadStart(&slot->thread))) {
         close(fd);
         slot->used = false;
     }
+    return true;
+}
+
+/* ---- setup ------------------------------------------------------------- */
+
+static Result net_init(void) {
+    SocketInitConfig c = *socketGetDefaultInitConfig();
+    /* A thread that waits in recv or poll occupies a BSD session. */
+    c.num_bsd_sessions = MAX_SESSIONS + 1;
+#ifdef PLUGIN
+    c.tcp_tx_buf_size = c.tcp_rx_buf_size = 0x10000;
+    c.tcp_tx_buf_max_size = c.tcp_rx_buf_max_size = 0x20000;
+    c.udp_tx_buf_size = c.udp_rx_buf_size = 0;
+    c.sb_efficiency = 3;   /* 768 KiB from the heap */
+    c.bsd_service_type = BsdServiceType_Auto;
+#endif
+    return socketInitialize(&c);
+}
+
+/* Starts wolfSSH with the host key, and writes the key's fingerprint to fp. */
+static bool ssh_init(char* fp, size_t fpSz) {
+    static byte der[512];
+    word32 derSz;
+    if (wolfSSH_Init() != WS_SUCCESS || !(g_ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL))) {
+        say("wolfSSH init failed");
+        return false;
+    }
+    wolfSSH_CTX_SetWindowPacketSize(g_ctx, WINDOW_SIZE, 0);
+    if (host_key(der, sizeof(der), &derSz, fp, fpSz) ||
+        wolfSSH_CTX_UsePrivateKey_buffer(g_ctx, der, derSz, WOLFSSH_FORMAT_ASN1) != WS_SUCCESS) {
+        say("Host key failed (%s)", HOST_KEY);
+        return false;
+    }
+    wolfSSH_SetUserAuth(g_ctx, user_auth);
+    wolfSSH_SetUserAuthTypes(g_ctx, auth_types);
+    return true;
+}
+
+/* Returns the listening socket, or -1. */
+static int listen_on(int port) {
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_ANY };
+    int one = 1, fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) || listen(fd, 4)) {
+        LOG("cannot listen on port %d: errno %d", port, errno);
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 /* ---- main -------------------------------------------------------------- */
 
-int main(void) {
-    static byte der[512];
-    word32 derSz;
+#ifdef PLUGIN
+
+/* Serves for as long as the console is on. Sleep mode or a network change can
+   break the listening socket, so it is opened again whenever it fails. */
+static void serve(void* arg) {
+    (void)arg;
     char fp[64];
-    int lfd = -1;
+    Result rc = net_init();
+    if (R_FAILED(rc)) { LOG("sockets failed: 0x%x", rc); return; }
+    if (!ssh_init(fp, sizeof(fp))) return;
+    LOG("host key %s", fp);
+    if (access(AUTH_KEYS, R_OK)) LOG("no %s yet: nobody can log in", AUTH_KEYS);
+
+    for (int lfd = -1;;) {
+        if (lfd < 0) {
+            if ((lfd = listen_on(PORT)) < 0) { svcSleepThread(10000000000); continue; }
+            LOG("listening on port %d", PORT);
+        }
+        struct pollfd p = { .fd = lfd, .events = POLLIN };
+        int pr = poll(&p, 1, 1000);
+        if (pr < 0 || (pr > 0 && (!(p.revents & POLLIN) || !accept_one(lfd)))) {
+            LOG("listening socket failed: errno %d", errno);
+            close(lfd);
+            lfd = -1;
+            svcSleepThread(1000000000);
+        }
+        reap(false);
+    }
+}
+
+int main(void) {
+    // kaiHEN waits up to 5 s for `ready`, so say it before the slow work.
+    Handle ready;
+    Result rc = pluginRuntimeInitialize(&ready);
+    if (R_FAILED(rc)) return rc;
+    rc = fsInitialize();
+    if (R_SUCCEEDED(rc)) rc = fsdevMountSdmc();
+    svcSignalEvent(ready);
+    if (R_SUCCEEDED(rc)) {
+        chdir("sdmc:/");
+        mkdir("sdmc:/switch", 0777);
+        mkdir(CONF_DIR, 0777);
+        remove(CONF_DIR "/" LOG_NAME);
+        LOG("plugin start base=0x%lx", (u64)__start__);
+        // The main thread's stack is only 64 KiB.
+        Thread t;
+        rc = threadCreate(&t, serve, NULL, NULL, STACK_SIZE, 0x2C, -2);
+        if (R_SUCCEEDED(rc)) rc = threadStart(&t);
+        if (R_SUCCEEDED(rc)) threadWaitForExit(&t);
+        LOG("plugin stopped: 0x%x", rc);
+    }
+    pluginRuntimeExit();
+    return rc;
+}
+
+#else
+
+int main(void) {
+    char fp[64];
+    int lfd = -1, port = PORT;
 
     mkdir(CONF_DIR, 0777);
     remove(CONF_DIR "/crash.txt");
-    g_log = fopen(CONF_DIR "/sshd.log", "w");
+    remove(CONF_DIR "/" LOG_NAME);
     LOG("start base=0x%lx", (u64)__start__);
     {   // what the loader says about the program that ran before us
         FILE* f = fopen(CONF_DIR "/lastload.txt", "w");
@@ -540,38 +774,25 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     LOG("pad ok");
-    Result rc = socketInitializeDefault();
-    LOG("socketInitializeDefault rc=0x%x", rc);
+    Result rc = net_init();
+    LOG("sockets rc=0x%x", rc);
     chdir("sdmc:/");
 
     printf("Switch 2 sshd\n\n");
     consoleUpdate(NULL);
-    if (wolfSSH_Init() != WS_SUCCESS || !(g_ctx = wolfSSH_CTX_new(WOLFSSH_ENDPOINT_SERVER, NULL))) {
-        LOG("wolfSSH init failed");
-        printf("wolfSSH init failed\n");
-        goto wait;
-    }
-    LOG("wolfSSH ctx ok");
-    int hk = host_key(der, sizeof(der), &derSz, fp, sizeof(fp));
-    LOG("host_key=%d derSz=%u", hk, derSz);
-    if (hk || wolfSSH_CTX_UsePrivateKey_buffer(g_ctx, der, derSz, WOLFSSH_FORMAT_ASN1) != WS_SUCCESS) {
-        printf("Host key failed (%s)\n", HOST_KEY);
+    if (!ssh_init(fp, sizeof(fp))) {
+        LOG("ssh_init failed");
         goto wait;
     }
     LOG("host key loaded %s", fp);
-    wolfSSH_SetUserAuth(g_ctx, user_auth);
-    wolfSSH_SetUserAuthTypes(g_ctx, auth_types);
 
-    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(PORT), .sin_addr.s_addr = INADDR_ANY };
-    int one = 1;
-    lfd = socket(AF_INET, SOCK_STREAM, 0);
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (lfd < 0 || bind(lfd, (struct sockaddr*)&addr, sizeof(addr)) || listen(lfd, 4)) {
-        LOG("listen failed fd=%d errno=%d", lfd, errno);
-        printf("Cannot listen on port %d\n", PORT);
+    /* The plugin may have the port already; the app is still useful for `launch`. */
+    if ((lfd = listen_on(port)) < 0) lfd = listen_on(++port);
+    if (lfd < 0) {
+        printf("Cannot listen on port %d or %d\n", PORT, port);
         goto wait;
     }
-    LOG("listening");
+    LOG("listening on port %d", port);
 
     u32 ip = 0;
     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
@@ -580,7 +801,8 @@ int main(void) {
     }
     struct in_addr ia = { .s_addr = ip };
     LOG("ip=%s", inet_ntoa(ia));
-    printf("Listening on %s:%d\n", inet_ntoa(ia), PORT);
+    printf("Listening on %s:%d\n", inet_ntoa(ia), port);
+    if (port != PORT) printf("(port %d is taken, probably by the sshd plugin)\n", PORT);
     printf("Host key %s\n", fp);
     if (access(AUTH_KEYS, R_OK))
         printf("\nNo %s yet:\nadd your public key there, or nobody can log in.\n", AUTH_KEYS);
@@ -617,3 +839,5 @@ wait:
     if (g_launch && envHasNextLoad()) envSetNextLoad(g_next_path, g_next_argv);
     return 0;
 }
+
+#endif

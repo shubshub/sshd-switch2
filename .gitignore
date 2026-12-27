@@ -2,6 +2,7 @@ build/
 build-wolf/
 libwolf/
 *.nro
+*.nso
 *.elf
 *.nacp
 *.o
