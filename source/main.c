@@ -384,8 +384,13 @@ static void sftp(WOLFSSH* ssh) {
             if (err == WS_WANT_WRITE) continue;
         }
 
+        /* Clients pipeline requests, and wolfSSH queues any it meets on the
+           socket while sending. Waiting on the socket then would stall each
+           one for the full timeout. A pending send does need the wait: it is
+           short of window until the client's next packet. */
+        bool queued = !wolfSSH_SFTP_PendingSend(ssh) && wolfSSH_stream_peek(ssh, NULL, 1) > 0;
         struct pollfd p = { .fd = fd, .events = POLLIN };
-        int pr = poll(&p, 1, 1000);
+        int pr = poll(&p, 1, queued ? 0 : 1000);
         if (pr < 0 || (p.revents & (POLLERR | POLLNVAL))) return;
         if (pr > 0 || ret == WS_WANT_READ || ret == WS_WANT_WRITE) {
             ret = wolfSSH_worker(ssh, NULL);

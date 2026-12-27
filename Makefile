@@ -45,7 +45,7 @@ INCLUDES	:=	include lib/wolfssl lib/wolfssh
 #ROMFS	:=	romfs
 APP_TITLE	:=	sshd
 APP_AUTHOR	:=	switch2recomptest
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.0.1
 
 #---------------------------------------------------------------------------------
 # options for code generation
