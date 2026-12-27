@@ -607,6 +607,7 @@ static int cmd_padtype(Sess* s, const char* x) {
 
 #define SCREEN_1080P 0x20200
 #define SCREEN_720P  0x20100
+#define SCREEN_NONE  0x10d310     /* no game or app is showing: the HOME Menu, a loading screen */
 #define SCREEN_SIZE  0x104110     /* the screen has the other resolution */
 
 /* caps2:s 101: a JPEG of the screen, straight to memory. It lowers the quality
@@ -623,6 +624,62 @@ static Result screen_get(Service* caps, u32* mode, byte* buf, size_t cap, u64* s
         *mode = *mode == SCREEN_1080P ? SCREEN_720P : SCREEN_1080P;
     }
     return R_SUCCEEDED(rc) && (!*size || *size > cap) ? MAKERESULT(Module_Libnx, LibnxError_BadInput) : rc;
+}
+
+#define ALBUM "sdmc:/Nintendo/Album"
+
+/* The newest picture, Album/<year>/<month>/<day>/<time>-<id>.jpg; "" if none.
+   All names start with the date or time, so the newest is the last by name. */
+static void album_newest(char* path, size_t sz) {
+    snprintf(path, sz, "%s", ALBUM);
+    for (int level = 0; level < 4; level++) {
+        char best[256] = "";
+        DIR* d = opendir(path);
+        if (!d) break;
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            size_t n = strlen(e->d_name);
+            bool jpg = n > 4 && !strcasecmp(e->d_name + n - 4, ".jpg");
+            if (*e->d_name >= '0' && *e->d_name <= '9' && jpg == (level == 3) && strcmp(e->d_name, best) > 0)
+                snprintf(best, sizeof(best), "%s", e->d_name);
+        }
+        closedir(d);
+        if (!*best) break;
+        size_t len = strlen(path);
+        snprintf(path + len, sz - len, "/%s", best);
+        if (level == 3) return;
+    }
+    *path = 0;
+}
+
+/* For the HOME Menu, which screen_get cannot see: presses the Capture button,
+   sends the picture that the system saves in the album, and deletes it.
+   ponytail: finds the picture by name, so one that the user takes in the same
+   second could be mistaken for it, and setting the clock back hides it. */
+static bool screen_from_album(Sess* s) {
+    char before[512], path[512];
+    char* press[] = { "press", "CAPTURE" };
+    byte buf[4096];
+    FILE* f = NULL;
+    album_newest(before, sizeof(before));
+    if (cmd_pad(s, 2, press)) return false;
+    for (u64 end = now_ms() + 5000; !f && now_ms() < end; svcSleepThread(100000000)) {
+        album_newest(path, sizeof(path));
+        /* it does not open while the system still writes it */
+        if (*path && strcmp(path, before) > 0) f = fopen(path, "rb");
+    }
+    if (!f) return false;
+    size_t n, total = 0;
+    bool sent = true;
+    while (sent && (n = fread(buf, 1, sizeof(buf), f)) > 0) { sent = send_all(s, buf, n); total += n; }
+    sent = sent && total && !ferror(f);
+    fclose(f);
+    if (sent) unlink(path);
+    return sent;
+}
+
+static void to_stderr(Sess* s, const char* text) {      /* stdout is the picture */
+    wolfSSH_extended_data_send(s->ssh, (byte*)text, strlen(text));
 }
 
 /* screenshot: one picture. video [KB]: pictures one after another (MJPEG) of at
@@ -654,19 +711,23 @@ static int cmd_screen(Sess* s, bool video, const char* x) {
             frames++;
             bytes += size;
             tries = 0;
-        } else if (!video && ++tries > 40) break;
+        } else if (++tries == 5) {
+            if (!video) break;
+            to_stderr(s, "video: waiting for a game or app (the HOME Menu cannot be shown)\n");
+        }
         if (R_SUCCEEDED(rc) && !video) break;
         if (!keep_going(s, R_SUCCEEDED(rc) ? 0 : 50)) break;
     }
-    if (open) serviceClose(&caps);
+    if (open) serviceClose(&caps);              /* first: Capture works again only now */
     free(buf);
     u64 ms = now_ms() - start;
     LOG("%s: 0x%x, %ld pictures, %lu KB in %lu ms, %lu of them taking pictures", video ? "video" : "screenshot",
         rc, frames, (unsigned long)(bytes / 1024), (unsigned long)ms, (unsigned long)get_ms);
-    if (!frames) {                              /* on stderr: stdout is the picture */
+    if (!video && rc == SCREEN_NONE && screen_from_album(s)) frames++;
+    if (!frames && rc) {
         char msg[64];
-        int n = snprintf(msg, sizeof(msg), "cannot take a picture: 0x%x\n", rc);
-        wolfSSH_extended_data_send(s->ssh, (byte*)msg, n);
+        snprintf(msg, sizeof(msg), "cannot take a picture: 0x%x\n", rc);
+        to_stderr(s, msg);
     }
     mutexUnlock(&lock);
     return !frames;

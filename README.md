@@ -116,9 +116,11 @@ The buttons are A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTU
 LSL LSR RSL RSR for the Joy-Cons' side buttons. GL and GR have no name yet, because their
 codes are not known.
 
-**`video`** is 1080p at about 17 pictures a second and up to 7 MB/s (MJPEG). The number is the
-most KB that one picture may take, 400 if left out: a lower one saves network traffic. While
-`video` or `screenshot` runs, the Capture button does nothing. The system call behind both was
+**`video`** is 1080p at 14 to 24 pictures a second and up to 7 MB/s (MJPEG). It shows games and
+homebrew, not the HOME Menu or what the system draws over a game. The number is the most KB
+that one picture may take, 400 if left out: a lower one saves network traffic. While it runs,
+the Capture button does nothing. On the HOME Menu, `screenshot` presses Capture instead and
+deletes the picture from the album, which has to be on the SD card. The system call behind both was
 found by [Chlorine](https://github.com/Ben216k/Chlorine) and
 [SimpleStreamer](https://github.com/calbeeb/SimpleStreamer), now OunceDVR, which streams games
 at 60 fps and more with sound, but needs its own patched kaiHEN files.
