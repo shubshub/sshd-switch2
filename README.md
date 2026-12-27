@@ -100,7 +100,8 @@ Paths are SD card paths: `/switch/...` is `sdmc:/switch/...`.
 | `stick <left\|right> <direction> [time]` | push a stick: `stick left up 500ms`, or in percent, right and up: `stick right 70,-30 1s` |
 | `buttons [time]` | show what the connected controllers send, with the codes that `press` and `hold` also take |
 | `pad off` | remove the virtual controller now |
-| `screenshot` | press Capture and send the picture, which is then deleted from the album: `ssh -p 2222 switch@<console IP> screenshot > screen.jpg`. Captures must be saved to the SD card |
+| `screenshot` | a JPEG of the screen: `ssh -p 2222 switch@<console IP> screenshot > screen.jpg` |
+| `video [KB]` | the screen live, without sound: `ssh -p 2222 switch@<console IP> video \| ffplay -fflags nobuffer -flags low_delay -f mjpeg -` |
 | `help`, `exit` | |
 
 You can also run one command without a session, for example
@@ -115,8 +116,12 @@ The buttons are A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTU
 LSL LSR RSL RSR for the Joy-Cons' side buttons. GL and GR have no name yet, because their
 codes are not known.
 
-**`screenshot`** shows the HOME Menu, games and homebrew, but not what the system itself
-leaves out of captures, such as the GameChat menu.
+**`video`** is 1080p at about 17 pictures a second and up to 7 MB/s (MJPEG). The number is the
+most KB that one picture may take, 400 if left out: a lower one saves network traffic. While
+`video` or `screenshot` runs, the Capture button does nothing. The system call behind both was
+found by [Chlorine](https://github.com/Ben216k/Chlorine) and
+[SimpleStreamer](https://github.com/calbeeb/SimpleStreamer), now OunceDVR, which streams games
+at 60 fps and more with sound, but needs its own patched kaiHEN files.
 
 **`launch`** hands the console over to another NRO through the homebrew loader:
 `launch /switch/myapp/myapp.nro`. sshd exits as soon as your session closes, and the

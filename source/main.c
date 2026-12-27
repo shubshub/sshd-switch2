@@ -603,78 +603,73 @@ static int cmd_padtype(Sess* s, const char* x) {
     return busy;
 }
 
-/* ---- screenshot -------------------------------------------------------- */
+/* ---- screen ------------------------------------------------------------ */
 
-#define ALBUM "sdmc:/Nintendo/Album"
+#define SCREEN_1080P 0x20200
+#define SCREEN_720P  0x20100
+#define SCREEN_SIZE  0x104110     /* the screen has the other resolution */
 
-/* The newest picture, Album/<year>/<month>/<day>/<time>-<id>.jpg; "" if none.
-   All names start with the date or time, so the newest is the last by name. */
-static void album_newest(char* path, size_t sz) {
-    snprintf(path, sz, "%s", ALBUM);
-    for (int level = 0; level < 4; level++) {
-        char best[256] = "";
-        DIR* d = opendir(path);
-        if (!d) break;
-        struct dirent* e;
-        while ((e = readdir(d))) {
-            size_t n = strlen(e->d_name);
-            bool jpg = n > 4 && !strcasecmp(e->d_name + n - 4, ".jpg");
-            if (*e->d_name >= '0' && *e->d_name <= '9' && jpg == (level == 3) && strcmp(e->d_name, best) > 0)
-                snprintf(best, sizeof(best), "%s", e->d_name);
-        }
-        closedir(d);
-        if (!*best) break;
-        size_t len = strlen(path);
-        snprintf(path + len, sz - len, "/%s", best);
-        if (level == 3) return;
+/* caps2:s 101: a JPEG of the screen, straight to memory. It lowers the quality
+   until the picture fits. The call was found by the Chlorine and SimpleStreamer
+   projects. While caps2:s is open the Capture button does nothing. */
+static Result screen_get(Service* caps, u32* mode, byte* buf, size_t cap, u64* size) {
+    Result rc = 0;
+    for (int i = 0; i < 2; i++) {
+        *size = 0;
+        rc = serviceDispatchInOut(caps, 101, *mode, *size,
+            .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out | SfBufferAttr_HipcMapTransferAllowsNonSecure },
+            .buffers = { { buf, cap } });
+        if (rc != SCREEN_SIZE) break;
+        *mode = *mode == SCREEN_1080P ? SCREEN_720P : SCREEN_1080P;
     }
-    *path = 0;
+    return R_SUCCEEDED(rc) && (!*size || *size > cap) ? MAKERESULT(Module_Libnx, LibnxError_BadInput) : rc;
 }
 
-/* Presses the Capture button, sends the picture that the system saves, and
-   deletes that picture. caps:sc could take one directly, but the Switch 2
-   refuses it (0x668ce).
-   ponytail: finds the picture by name, so one of the user's own taken in the
-   same second could be mistaken for it, and setting the clock back hides it. */
-static int cmd_screenshot(Sess* s, const char* x) {
+/* screenshot: one picture. video [KB]: pictures one after another (MJPEG) of at
+   most that size, until the user stops it. */
+static int cmd_screen(Sess* s, bool video, const char* x) {
     static Mutex lock;
-    if (s->tty || x) {
-        out(s, "Run it from your PC: ssh -p 2222 switch@<console IP> screenshot > screen.jpg\n");
+    int kb = video ? (x ? atoi(x) : 400) : 1024;
+    if (s->tty || (x && !video) || kb < 50 || kb > 1024) {
+        out(s, video ? "Run it from your PC: ssh -p 2222 switch@<console IP> video [50-1024 KB per picture] | ffplay -f mjpeg -\n"
+                     : "Run it from your PC: ssh -p 2222 switch@<console IP> screenshot > screen.jpg\n");
         return 1;
     }
-    mutexLock(&lock);
-    char before[512], path[512];
-    struct stat st = {0};
-    long size = -1;
-    bool found = false, sent = false;
-    album_newest(before, sizeof(before));
-    char* press[] = { "press", "CAPTURE" };
-    bool ok = cmd_pad(s, 2, press) == 0;
-    for (u64 end = now_ms() + 5000; ok && !found && now_ms() < end; ok = pad_wait(s, 100)) {
-        album_newest(path, sizeof(path));
-        if (!*path || strcmp(path, before) <= 0 || stat(path, &st)) continue;
-        found = st.st_size > 0 && st.st_size == size;       /* no longer growing */
-        size = st.st_size;
+    if (!mutexTryLock(&lock)) { out(s, "another connection is watching\n"); return 1; }
+    size_t cap = kb * 1024;
+    byte* buf = memalign(0x1000, cap);
+    Service caps = {0};
+    Result rc = buf ? smGetService(&caps, "caps2:s") : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    bool open = R_SUCCEEDED(rc), sent = false;
+    u64 start = now_ms(), get_ms = 0, bytes = 0, size;
+    long frames = 0;
+    u32 mode = SCREEN_1080P;
+    for (int tries = 0; open; ) {
+        u64 t = now_ms();
+        rc = screen_get(&caps, &mode, buf, cap, &size);
+        get_ms += now_ms() - t;
+        if (R_SUCCEEDED(rc)) {
+            sent = send_all(s, buf, size);
+            if (!sent) break;
+            frames++;
+            bytes += size;
+            tries = 0;
+        } else if (!video && ++tries > 40) break;
+        if (R_SUCCEEDED(rc) && !video) break;
+        if (!keep_going(s, R_SUCCEEDED(rc) ? 0 : 50)) break;
     }
-    if (found) {
-        byte buf[4096];
-        size_t n;
-        long total = 0;
-        FILE* f = fopen(path, "rb");
-        if (f) {
-            sent = true;
-            while (sent && (n = fread(buf, 1, sizeof(buf), f)) > 0) { sent = send_all(s, buf, n); total += n; }
-            sent = sent && total == size;
-            fclose(f);
-        }
-        if (sent) unlink(path);
-    } else if (ok) {                            /* on stderr: stdout is the picture */
-        static char msg[] = "screenshot: no picture appeared in " ALBUM " (does this screen allow captures, and are they saved to the SD card?)\n";
-        wolfSSH_extended_data_send(s->ssh, (byte*)msg, sizeof(msg) - 1);
+    if (open) serviceClose(&caps);
+    free(buf);
+    u64 ms = now_ms() - start;
+    LOG("%s: 0x%x, %ld pictures, %lu KB in %lu ms, %lu of them taking pictures", video ? "video" : "screenshot",
+        rc, frames, (unsigned long)(bytes / 1024), (unsigned long)ms, (unsigned long)get_ms);
+    if (!frames) {                              /* on stderr: stdout is the picture */
+        char msg[64];
+        int n = snprintf(msg, sizeof(msg), "cannot take a picture: 0x%x\n", rc);
+        wolfSSH_extended_data_send(s->ssh, (byte*)msg, n);
     }
-    LOG("screenshot: %s, %ld bytes", sent ? "sent" : "failed", size);
     mutexUnlock(&lock);
-    return sent ? 0 : 1;
+    return !frames;
 }
 
 /* ---- commands ---------------------------------------------------------- */
@@ -735,7 +730,7 @@ static int run_cmd(Sess* s, char* line) {
                "mkdir <dir>  rmdir <dir>  rm <file>  mv <from> <to>\n"
                "launch <nro> [arg]  exit\n"
                "press <buttons>...  hold <buttons> <time>  stick <left|right> <direction> [time]\n"
-               "buttons [time]  pad off  screenshot\n"
+               "buttons [time]  pad off  screenshot  video\n"
                "Paths are on the SD card. Use sftp/scp to copy files.\n");
         return 0;
     }
@@ -765,7 +760,7 @@ static int run_cmd(Sess* s, char* line) {
     if (!strcmp(c, "press") || !strcmp(c, "hold") || !strcmp(c, "stick")) return cmd_pad(s, argc, argv);
     if (!strcmp(c, "buttons")) return cmd_buttons(s, argc, argv);
     if (!strcmp(c, "pad")) return cmd_padtype(s, x);
-    if (!strcmp(c, "screenshot")) return cmd_screenshot(s, x);
+    if (!strcmp(c, "screenshot") || !strcmp(c, "video")) return cmd_screen(s, *c == 'v', x);
     if (!strcmp(c, "tail")) {
         bool follow = x && !strcmp(x, "-f");
         if (follow) x = argc > 2 ? argv[2] : NULL;
