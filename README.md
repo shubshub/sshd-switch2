@@ -95,10 +95,18 @@ Paths are SD card paths: `/switch/...` is `sdmc:/switch/...`.
 | `tail [-f] <file>` | print the end of a file; `-f` keeps printing what is added, until Ctrl-C |
 | `mkdir <dir>`, `rmdir <dir>`, `rm <file>`, `mv <from> <to>` | manage files |
 | `launch <nro> [arg]` | start that homebrew when the session closes; sshd exits (app only) |
+| `press <buttons>...` | tap buttons on a virtual controller: `press A`, `press L+R`, `press DOWN DOWN A` |
+| `hold <buttons> <time>` | hold them: `hold R 5s` |
+| `stick <left\|right> <direction> [time]` | push a stick: `stick left up 500ms` |
 | `help`, `exit` | |
 
 You can also run one command without a session, for example
 `ssh -p 2222 switch@<console IP> ls /switch`.
+
+**`press`, `hold` and `stick`** add a virtual Pro Controller, which stays until it has been
+unused for a minute. Commands in different connections use the same one, so one can hold a
+button while another presses more. Ctrl-C lets go. Do not use this in online games:
+automated input can get a console banned.
 
 **`launch`** hands the console over to another NRO through the homebrew loader:
 `launch /switch/myapp/myapp.nro`. sshd exits as soon as your session closes, and the

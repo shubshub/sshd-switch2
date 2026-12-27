@@ -10,6 +10,8 @@
 #include <stdarg.h>
 #include <stdalign.h>
 #include <errno.h>
+#include <strings.h>
+#include <malloc.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -341,6 +343,190 @@ static bool keep_going(Sess* s, int ms) {
     return running;
 }
 
+/* ---- virtual controller ------------------------------------------------ */
+
+/* One controller for all connections, so that one can hold R while another
+   presses A. It is added on first use and removed once unused for a minute:
+   while it exists it takes a player number. */
+static struct {
+    Mutex lock;
+    bool on;
+    int users;
+    u64 idle_since;               /* seconds */
+    void* work;
+    HiddbgHdlsSessionId session;
+    HiddbgHdlsHandle handle;
+    HiddbgHdlsState state;
+} g_pad;
+
+static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
+
+static void pad_remove(void) {
+    hiddbgDetachHdlsVirtualDevice(g_pad.handle);
+    hiddbgReleaseHdlsWorkBuffer(g_pad.session);
+    hiddbgExit();
+    free(g_pad.work);
+    g_pad.work = NULL;
+    g_pad.on = false;
+}
+
+static Result pad_add(void) {
+    const HiddbgHdlsDeviceInfo info = {
+        .deviceType = HidDeviceType_FullKey3, .npadInterfaceType = HidNpadInterfaceType_Bluetooth,
+        .singleColorBody = RGBA8_MAXALPHA(40, 120, 200), .singleColorButtons = RGBA8_MAXALPHA(255, 255, 255),
+        .colorLeftGrip = RGBA8_MAXALPHA(40, 120, 200), .colorRightGrip = RGBA8_MAXALPHA(40, 120, 200),
+    };
+    LOG("pad: open hid:dbg");
+    Result rc = hiddbgInitialize();
+    if (R_FAILED(rc)) return rc;
+    g_pad.work = memalign(0x1000, 0x1000);
+    rc = g_pad.work ? hiddbgAttachHdlsWorkBuffer(&g_pad.session, g_pad.work, 0x1000)
+                    : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    if (R_SUCCEEDED(rc)) {
+        rc = hiddbgAttachHdlsVirtualDevice(&g_pad.handle, &info);
+        if (R_FAILED(rc)) hiddbgReleaseHdlsWorkBuffer(g_pad.session);
+    }
+    if (R_FAILED(rc)) {
+        hiddbgExit();
+        free(g_pad.work);
+        g_pad.work = NULL;
+        return rc;
+    }
+    g_pad.state = (HiddbgHdlsState){ .battery_level = 4, .flags = BIT(0) };
+    g_pad.on = true;
+    return 0;
+}
+
+static bool pad_begin(Sess* s) {
+    bool there = false, added = false;
+    Result rc = 0;
+    mutexLock(&g_pad.lock);
+    /* Sleep mode may have removed it. */
+    if (g_pad.on && (R_FAILED(hiddbgIsHdlsVirtualDeviceAttached(g_pad.session, g_pad.handle, &there)) || !there))
+        pad_remove();
+    if (!g_pad.on) {
+        rc = pad_add();
+        added = true;
+        LOG("pad: add controller: 0x%x", rc);
+    }
+    if (R_SUCCEEDED(rc)) g_pad.users++;
+    mutexUnlock(&g_pad.lock);
+    if (R_FAILED(rc)) { out(s, "cannot add a virtual controller: 0x%x\n", rc); return false; }
+    if (added) svcSleepThread(1000000000);      /* until the system has given it a player number */
+    return true;
+}
+
+static void pad_end(void) {
+    mutexLock(&g_pad.lock);
+    g_pad.users--;
+    g_pad.idle_since = now_ms() / 1000;
+    mutexUnlock(&g_pad.lock);
+}
+
+/* Called by the main loop. Never waits: opening hid:dbg could hang. */
+static void pad_idle(bool stop) {
+    if (!mutexTryLock(&g_pad.lock)) return;
+    if (g_pad.on && (stop || (!g_pad.users && now_ms() / 1000 - g_pad.idle_since >= 60))) {
+        pad_remove();
+        LOG("pad: controller removed");
+    }
+    mutexUnlock(&g_pad.lock);
+}
+
+/* Presses or lets go of buttons, and moves the left (0) or right (1) stick. */
+static bool pad_set(Sess* s, u64 buttons, bool down, int stick, s32 x, s32 y) {
+    mutexLock(&g_pad.lock);
+    if (down) g_pad.state.buttons |= buttons; else g_pad.state.buttons &= ~buttons;
+    if (stick == 0) g_pad.state.analog_stick_l = (HidAnalogStickState){ x, y };
+    if (stick == 1) g_pad.state.analog_stick_r = (HidAnalogStickState){ x, y };
+    Result rc = g_pad.on ? hiddbgSetHdlsState(g_pad.handle, &g_pad.state) : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    mutexUnlock(&g_pad.lock);
+    if (R_FAILED(rc)) out(s, "the virtual controller failed: 0x%x\n", rc);
+    return R_SUCCEEDED(rc);
+}
+
+/* "A", "l+r", "home": 0 if a name is unknown. */
+static u64 pad_buttons(const char* text) {
+    static const struct { const char* name; u64 bit; } names[] = {
+        {"A", HidNpadButton_A}, {"B", HidNpadButton_B}, {"X", HidNpadButton_X}, {"Y", HidNpadButton_Y},
+        {"L", HidNpadButton_L}, {"R", HidNpadButton_R}, {"ZL", HidNpadButton_ZL}, {"ZR", HidNpadButton_ZR},
+        {"PLUS", HidNpadButton_Plus}, {"MINUS", HidNpadButton_Minus},
+        {"UP", HidNpadButton_Up}, {"DOWN", HidNpadButton_Down}, {"LEFT", HidNpadButton_Left}, {"RIGHT", HidNpadButton_Right},
+        {"LS", HidNpadButton_StickL}, {"RS", HidNpadButton_StickR},
+        {"HOME", HiddbgNpadButton_Home}, {"CAPTURE", HiddbgNpadButton_Capture},
+    };
+    u64 all = 0;
+    for (;;) {
+        size_t n = strcspn(text, "+"), i = 0, count = sizeof(names) / sizeof(names[0]);
+        while (i < count && (strlen(names[i].name) != n || strncasecmp(names[i].name, text, n))) i++;
+        if (i == count) return 0;
+        all |= names[i].bit;
+        if (!text[n]) return all;
+        text += n + 1;
+    }
+}
+
+/* "2s", "0.5s", "300ms" to milliseconds; 0 unless within a minute. */
+static int pad_time(const char* text) {
+    char* end;
+    double v = strtod(text, &end);
+    if (!strcmp(end, "s")) v *= 1000;
+    else if (strcmp(end, "ms")) return 0;
+    return v >= 1 && v <= 60000 ? (int)v : 0;
+}
+
+/* Waits; false once the user stops the command or the connection ends. */
+static bool pad_wait(Sess* s, int ms) {
+    for (u64 end = now_ms() + ms, now; (now = now_ms()) < end;)
+        if (!keep_going(s, end - now)) return false;
+    return true;
+}
+
+/* press <buttons>...   hold <buttons> <time>   stick <left|right> <direction> [time] */
+static int cmd_pad(Sess* s, int argc, char** argv) {
+    static const struct { const char* name; s32 x, y; } dirs[] = {
+        {"up", 0, JOYSTICK_MAX}, {"down", 0, -JOYSTICK_MAX}, {"left", -JOYSTICK_MAX, 0}, {"right", JOYSTICK_MAX, 0},
+    };
+    const char* c = argv[0];
+    int ms = 100, stick = -1, d = 0;
+    if (!strcmp(c, "press")) {
+        if (argc < 2) goto usage;
+        for (int i = 1; i < argc; i++) if (!pad_buttons(argv[i])) goto usage;
+    } else if (!strcmp(c, "hold")) {
+        if (argc != 3 || !pad_buttons(argv[1]) || !(ms = pad_time(argv[2]))) goto usage;
+        argc = 2;
+    } else {
+        if (argc < 3 || argc > 4) goto usage;
+        if (!strcasecmp(argv[1], "left")) stick = 0;
+        else if (!strcasecmp(argv[1], "right")) stick = 1;
+        while (d < 4 && strcasecmp(argv[2], dirs[d].name)) d++;
+        ms = argc == 4 ? pad_time(argv[3]) : 200;
+        if (stick < 0 || d == 4 || !ms) goto usage;
+        argc = 2;
+    }
+
+    if (!pad_begin(s)) return 1;
+    bool ok = true;
+    for (int i = 1; ok && i < argc; i++) {
+        u64 b = stick < 0 ? pad_buttons(argv[i]) : 0;
+        ok = pad_set(s, b, true, stick, dirs[d % 4].x, dirs[d % 4].y);
+        if (ok) ok = pad_wait(s, ms);
+        if (!pad_set(s, b, false, stick, 0, 0)) ok = false;    /* always let go */
+        if (ok) ok = pad_wait(s, 100);
+    }
+    pad_end();
+    return ok ? 0 : 1;
+usage:
+    out(s, "press <buttons>...         press A    press L+R    press DOWN DOWN A\n"
+           "hold <buttons> <time>      hold R 5s\n"
+           "stick <left|right> <up|down|left|right> [time]      stick left up 500ms\n"
+           "Buttons: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTURE\n"
+           "Times: up to 60s\n");
+    return 1;
+}
+
+/* ---- commands ---------------------------------------------------------- */
+
 /* Sends the last 4 KB of a file, from a line start, and with follow also what
    is added later. The file is open only while a block is read, so that the app
    writing it can still open it.
@@ -383,9 +569,9 @@ static int cmd_tail(Sess* s, const char* path, bool follow) {
 
 /* Runs one command line. Returns the exit status, or -1 to end the session. */
 static int run_cmd(Sess* s, char* line) {
-    char* argv[8];
+    char* argv[32];
     char a[1024], b[1024];
-    int argc = split(line, argv, 8);
+    int argc = split(line, argv, 32);
     if (!argc) return 0;
     const char* c = argv[0];
     const char* x = argc > 1 ? argv[1] : NULL;
@@ -395,6 +581,7 @@ static int run_cmd(Sess* s, char* line) {
         out(s, "ls [dir]  cd [dir]  pwd  cat <file>  tail [-f] <file>\n"
                "mkdir <dir>  rmdir <dir>  rm <file>  mv <from> <to>\n"
                "launch <nro> [arg]  exit\n"
+               "press <buttons>...  hold <buttons> <time>  stick <left|right> <direction> [time]\n"
                "Paths are on the SD card. Use sftp/scp to copy files.\n");
         return 0;
     }
@@ -421,6 +608,7 @@ static int run_cmd(Sess* s, char* line) {
         out(s, "launching %s when this session closes; sshd exits\n", a);
         return 0;
     }
+    if (!strcmp(c, "press") || !strcmp(c, "hold") || !strcmp(c, "stick")) return cmd_pad(s, argc, argv);
     if (!strcmp(c, "tail")) {
         bool follow = x && !strcmp(x, "-f");
         if (follow) x = argc > 2 ? argv[2] : NULL;
@@ -723,6 +911,7 @@ static void serve(void* arg) {
             svcSleepThread(1000000000);
         }
         reap(false);
+        pad_idle(false);
     }
 }
 
@@ -817,6 +1006,7 @@ wait:
             struct pollfd p = { .fd = lfd, .events = POLLIN };
             if (!g_launch && poll(&p, 1, 50) > 0) accept_one(lfd);
             reap(false);
+            pad_idle(false);
             if (g_launch) {                        // leave once the requesting session has closed
                 bool busy = false;
                 for (int i = 0; i < MAX_SESSIONS; i++) busy |= slots[i].used;
@@ -832,6 +1022,7 @@ wait:
     running = false;
     if (lfd >= 0) close(lfd);
     reap(true);
+    pad_idle(true);
     if (g_ctx) wolfSSH_CTX_free(g_ctx);
     wolfSSH_Cleanup();
     socketExit();
