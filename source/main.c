@@ -280,12 +280,13 @@ static void resolve(const Sess* s, const char* arg, char* res, size_t sz) {
     for (int i = 0; i < np && n < sz; i++) n += snprintf(res + n, sz - n, "/%s", parts[i]);
 }
 
-/* Splits a line into words; "double quotes" keep spaces. */
+/* Splits a line into words; "double quotes" keep spaces. -1 if over max. */
 static int split(char* line, char** argv, int max) {
     int argc = 0;
-    while (*line && argc < max) {
+    while (*line) {
         while (*line == ' ' || *line == '\t') line++;
         if (!*line) break;
+        if (argc == max) return -1;
         char quote = *line == '"' ? *line++ : 0;
         argv[argc++] = line;
         while (*line && (quote ? *line != quote : (*line != ' ' && *line != '\t'))) line++;
@@ -348,10 +349,14 @@ static bool keep_going(Sess* s, int ms) {
 /* One controller for all connections, so that one can hold R while another
    presses A. It is added on first use and removed once unused for a minute:
    while it exists it takes a player number. */
+#define PAD_PRO2 35               /* the Switch 2 Pro Controller; the older types have no C button */
+#define PAD_C    (1ul << 41)      /* found by trying codes until GameChat opened */
+
 static struct {
     Mutex lock;
     bool on;
     int users;
+    u8 type;                      /* HidDeviceType; 0 for PAD_PRO2 */
     u64 idle_since;               /* seconds */
     void* work;
     HiddbgHdlsSessionId session;
@@ -372,7 +377,7 @@ static void pad_remove(void) {
 
 static Result pad_add(void) {
     const HiddbgHdlsDeviceInfo info = {
-        .deviceType = HidDeviceType_FullKey3, .npadInterfaceType = HidNpadInterfaceType_Bluetooth,
+        .deviceType = g_pad.type ? g_pad.type : PAD_PRO2, .npadInterfaceType = HidNpadInterfaceType_Bluetooth,
         .singleColorBody = RGBA8_MAXALPHA(40, 120, 200), .singleColorButtons = RGBA8_MAXALPHA(255, 255, 255),
         .colorLeftGrip = RGBA8_MAXALPHA(40, 120, 200), .colorRightGrip = RGBA8_MAXALPHA(40, 120, 200),
     };
@@ -445,25 +450,49 @@ static bool pad_set(Sess* s, u64 buttons, bool down, int stick, s32 x, s32 y) {
     return R_SUCCEEDED(rc);
 }
 
-/* "A", "l+r", "home": 0 if a name is unknown. */
+static const struct { const char* name; u64 bit; } pad_names[] = {
+    {"A", HidNpadButton_A}, {"B", HidNpadButton_B}, {"X", HidNpadButton_X}, {"Y", HidNpadButton_Y},
+    {"L", HidNpadButton_L}, {"R", HidNpadButton_R}, {"ZL", HidNpadButton_ZL}, {"ZR", HidNpadButton_ZR},
+    {"PLUS", HidNpadButton_Plus}, {"MINUS", HidNpadButton_Minus},
+    {"UP", HidNpadButton_Up}, {"DOWN", HidNpadButton_Down}, {"LEFT", HidNpadButton_Left}, {"RIGHT", HidNpadButton_Right},
+    {"LS", HidNpadButton_StickL}, {"RS", HidNpadButton_StickR},
+    {"HOME", HiddbgNpadButton_Home}, {"CAPTURE", HiddbgNpadButton_Capture}, {"C", PAD_C},
+    {"LSL", HidNpadButton_LeftSL}, {"LSR", HidNpadButton_LeftSR}, {"RSL", HidNpadButton_RightSL}, {"RSR", HidNpadButton_RightSR},
+};
+#define PAD_NAMES (sizeof(pad_names) / sizeof(pad_names[0]))
+
+/* "A", "l+r", "home", or a code such as "0x20"; 0 if a name is unknown. */
 static u64 pad_buttons(const char* text) {
-    static const struct { const char* name; u64 bit; } names[] = {
-        {"A", HidNpadButton_A}, {"B", HidNpadButton_B}, {"X", HidNpadButton_X}, {"Y", HidNpadButton_Y},
-        {"L", HidNpadButton_L}, {"R", HidNpadButton_R}, {"ZL", HidNpadButton_ZL}, {"ZR", HidNpadButton_ZR},
-        {"PLUS", HidNpadButton_Plus}, {"MINUS", HidNpadButton_Minus},
-        {"UP", HidNpadButton_Up}, {"DOWN", HidNpadButton_Down}, {"LEFT", HidNpadButton_Left}, {"RIGHT", HidNpadButton_Right},
-        {"LS", HidNpadButton_StickL}, {"RS", HidNpadButton_StickR},
-        {"HOME", HiddbgNpadButton_Home}, {"CAPTURE", HiddbgNpadButton_Capture},
-    };
     u64 all = 0;
     for (;;) {
-        size_t n = strcspn(text, "+"), i = 0, count = sizeof(names) / sizeof(names[0]);
-        while (i < count && (strlen(names[i].name) != n || strncasecmp(names[i].name, text, n))) i++;
-        if (i == count) return 0;
-        all |= names[i].bit;
+        size_t n = strcspn(text, "+"), i = 0;
+        if (!strncasecmp(text, "0x", 2)) {
+            char* end;
+            u64 code = strtoull(text, &end, 16);
+            if (end != text + n || !code) return 0;
+            all |= code;
+        } else {
+            while (i < PAD_NAMES && (strlen(pad_names[i].name) != n || strncasecmp(pad_names[i].name, text, n))) i++;
+            if (i == PAD_NAMES) return 0;
+            all |= pad_names[i].bit;
+        }
         if (!text[n]) return all;
         text += n + 1;
     }
+}
+
+/* "up", or percentages right and up: "70,-30". */
+static bool pad_direction(const char* text, s32* x, s32* y) {
+    static const struct { const char* name; int x, y; } dirs[] = {
+        {"up", 0, 100}, {"down", 0, -100}, {"left", -100, 0}, {"right", 100, 0},
+    };
+    int px = 101, py = 101, used = 0;
+    for (int i = 0; i < 4; i++) if (!strcasecmp(text, dirs[i].name)) { px = dirs[i].x; py = dirs[i].y; }
+    if (px == 101 && (sscanf(text, "%4d,%4d%n", &px, &py, &used) != 2 || text[used])) return false;
+    if (px < -100 || px > 100 || py < -100 || py > 100) return false;
+    *x = px * JOYSTICK_MAX / 100;
+    *y = py * JOYSTICK_MAX / 100;
+    return true;
 }
 
 /* "2s", "0.5s", "300ms" to milliseconds; 0 unless within a minute. */
@@ -484,11 +513,9 @@ static bool pad_wait(Sess* s, int ms) {
 
 /* press <buttons>...   hold <buttons> <time>   stick <left|right> <direction> [time] */
 static int cmd_pad(Sess* s, int argc, char** argv) {
-    static const struct { const char* name; s32 x, y; } dirs[] = {
-        {"up", 0, JOYSTICK_MAX}, {"down", 0, -JOYSTICK_MAX}, {"left", -JOYSTICK_MAX, 0}, {"right", JOYSTICK_MAX, 0},
-    };
     const char* c = argv[0];
-    int ms = 100, stick = -1, d = 0;
+    int ms = 100, stick = -1;
+    s32 x = 0, y = 0;
     if (!strcmp(c, "press")) {
         if (argc < 2) goto usage;
         for (int i = 1; i < argc; i++) if (!pad_buttons(argv[i])) goto usage;
@@ -499,9 +526,8 @@ static int cmd_pad(Sess* s, int argc, char** argv) {
         if (argc < 3 || argc > 4) goto usage;
         if (!strcasecmp(argv[1], "left")) stick = 0;
         else if (!strcasecmp(argv[1], "right")) stick = 1;
-        while (d < 4 && strcasecmp(argv[2], dirs[d].name)) d++;
         ms = argc == 4 ? pad_time(argv[3]) : 200;
-        if (stick < 0 || d == 4 || !ms) goto usage;
+        if (stick < 0 || !ms || !pad_direction(argv[2], &x, &y)) goto usage;
         argc = 2;
     }
 
@@ -509,7 +535,7 @@ static int cmd_pad(Sess* s, int argc, char** argv) {
     bool ok = true;
     for (int i = 1; ok && i < argc; i++) {
         u64 b = stick < 0 ? pad_buttons(argv[i]) : 0;
-        ok = pad_set(s, b, true, stick, dirs[d % 4].x, dirs[d % 4].y);
+        ok = pad_set(s, b, true, stick, x, y);
         if (ok) ok = pad_wait(s, ms);
         if (!pad_set(s, b, false, stick, 0, 0)) ok = false;    /* always let go */
         if (ok) ok = pad_wait(s, 100);
@@ -519,10 +545,136 @@ static int cmd_pad(Sess* s, int argc, char** argv) {
 usage:
     out(s, "press <buttons>...         press A    press L+R    press DOWN DOWN A\n"
            "hold <buttons> <time>      hold R 5s\n"
-           "stick <left|right> <up|down|left|right> [time]      stick left up 500ms\n"
-           "Buttons: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTURE\n"
+           "stick <left|right> <up|down|left|right|x,y> [time]\n"
+           "                           stick left up 500ms    stick right 70,-30 1s\n"
+           "Buttons: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTURE C\n"
+           "         LSL LSR RSL RSR (the Joy-Cons' side buttons), or a code: 0x20\n"
            "Times: up to 60s\n");
     return 1;
+}
+
+/* buttons [time]: shows what the connected controllers send, to find the codes
+   of buttons that have no name here. */
+static int cmd_buttons(Sess* s, int argc, char** argv) {
+    int ms = argc > 1 ? pad_time(argv[1]) : 10000;
+    if (!ms) { out(s, "buttons [time]\n"); return 1; }
+    if (!pad_begin(s)) return 1;
+    struct { u64 handle, buttons; } last[16] = {0};
+    Result rc = 0;
+    out(s, "Press buttons on a controller now (Ctrl-C stops).\n");
+    for (u64 end = now_ms() + ms; now_ms() < end && keep_going(s, 20);) {
+        HiddbgHdlsStateList list;
+        mutexLock(&g_pad.lock);
+        rc = hiddbgDumpHdlsStates(g_pad.session, &list);
+        mutexUnlock(&g_pad.lock);
+        if (R_FAILED(rc)) { out(s, "failed: 0x%x\n", rc); break; }
+        for (int i = 0; i < list.total_entries && i < 16; i++) {
+            u64 h = list.entries[i].handle.handle, b = list.entries[i].state.buttons;
+            if (last[i].handle != h) out(s, "controller %d: type %u\n", i, list.entries[i].device.deviceType);
+            if (last[i].handle != h || last[i].buttons != b) {
+                char names[160] = "";
+                for (size_t k = 0; k < PAD_NAMES; k++)
+                    if (b & pad_names[k].bit) snprintf(names + strlen(names), sizeof(names) - strlen(names), " %s", pad_names[k].name);
+                out(s, "controller %d: 0x%lx%s\n", i, (unsigned long)b, names);
+            }
+            last[i].handle = h;
+            last[i].buttons = b;
+        }
+    }
+    pad_end();
+    return R_FAILED(rc);
+}
+
+/* pad off: removes the virtual controller now. pad <type>: which HidDeviceType to add next. */
+static int cmd_padtype(Sess* s, const char* x) {
+    int type = x ? atoi(x) : 0;
+    if (!x || (strcmp(x, "off") && (type < 1 || type > 63))) {
+        out(s, "pad off | pad <controller type, 35 is a Pro Controller 2>\n");
+        return 1;
+    }
+    mutexLock(&g_pad.lock);
+    bool busy = g_pad.users > 0;
+    if (!busy) {
+        if (g_pad.on) pad_remove();
+        if (type) g_pad.type = type;
+    }
+    mutexUnlock(&g_pad.lock);
+    if (busy) out(s, "pad: in use by another command\n");
+    return busy;
+}
+
+/* ---- screenshot -------------------------------------------------------- */
+
+#define ALBUM "sdmc:/Nintendo/Album"
+
+/* The newest picture, Album/<year>/<month>/<day>/<time>-<id>.jpg; "" if none.
+   All names start with the date or time, so the newest is the last by name. */
+static void album_newest(char* path, size_t sz) {
+    snprintf(path, sz, "%s", ALBUM);
+    for (int level = 0; level < 4; level++) {
+        char best[256] = "";
+        DIR* d = opendir(path);
+        if (!d) break;
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            size_t n = strlen(e->d_name);
+            bool jpg = n > 4 && !strcasecmp(e->d_name + n - 4, ".jpg");
+            if (*e->d_name >= '0' && *e->d_name <= '9' && jpg == (level == 3) && strcmp(e->d_name, best) > 0)
+                snprintf(best, sizeof(best), "%s", e->d_name);
+        }
+        closedir(d);
+        if (!*best) break;
+        size_t len = strlen(path);
+        snprintf(path + len, sz - len, "/%s", best);
+        if (level == 3) return;
+    }
+    *path = 0;
+}
+
+/* Presses the Capture button, sends the picture that the system saves, and
+   deletes that picture. caps:sc could take one directly, but the Switch 2
+   refuses it (0x668ce).
+   ponytail: finds the picture by name, so one of the user's own taken in the
+   same second could be mistaken for it, and setting the clock back hides it. */
+static int cmd_screenshot(Sess* s, const char* x) {
+    static Mutex lock;
+    if (s->tty || x) {
+        out(s, "Run it from your PC: ssh -p 2222 switch@<console IP> screenshot > screen.jpg\n");
+        return 1;
+    }
+    mutexLock(&lock);
+    char before[512], path[512];
+    struct stat st = {0};
+    long size = -1;
+    bool found = false, sent = false;
+    album_newest(before, sizeof(before));
+    char* press[] = { "press", "CAPTURE" };
+    bool ok = cmd_pad(s, 2, press) == 0;
+    for (u64 end = now_ms() + 5000; ok && !found && now_ms() < end; ok = pad_wait(s, 100)) {
+        album_newest(path, sizeof(path));
+        if (!*path || strcmp(path, before) <= 0 || stat(path, &st)) continue;
+        found = st.st_size > 0 && st.st_size == size;       /* no longer growing */
+        size = st.st_size;
+    }
+    if (found) {
+        byte buf[4096];
+        size_t n;
+        long total = 0;
+        FILE* f = fopen(path, "rb");
+        if (f) {
+            sent = true;
+            while (sent && (n = fread(buf, 1, sizeof(buf), f)) > 0) { sent = send_all(s, buf, n); total += n; }
+            sent = sent && total == size;
+            fclose(f);
+        }
+        if (sent) unlink(path);
+    } else if (ok) {                            /* on stderr: stdout is the picture */
+        static char msg[] = "screenshot: no picture appeared in " ALBUM " (does this screen allow captures, and are they saved to the SD card?)\n";
+        wolfSSH_extended_data_send(s->ssh, (byte*)msg, sizeof(msg) - 1);
+    }
+    LOG("screenshot: %s, %ld bytes", sent ? "sent" : "failed", size);
+    mutexUnlock(&lock);
+    return sent ? 0 : 1;
 }
 
 /* ---- commands ---------------------------------------------------------- */
@@ -572,6 +724,7 @@ static int run_cmd(Sess* s, char* line) {
     char* argv[32];
     char a[1024], b[1024];
     int argc = split(line, argv, 32);
+    if (argc < 0) { out(s, "too many words\n"); return 1; }
     if (!argc) return 0;
     const char* c = argv[0];
     const char* x = argc > 1 ? argv[1] : NULL;
@@ -582,6 +735,7 @@ static int run_cmd(Sess* s, char* line) {
                "mkdir <dir>  rmdir <dir>  rm <file>  mv <from> <to>\n"
                "launch <nro> [arg]  exit\n"
                "press <buttons>...  hold <buttons> <time>  stick <left|right> <direction> [time]\n"
+               "buttons [time]  pad off  screenshot\n"
                "Paths are on the SD card. Use sftp/scp to copy files.\n");
         return 0;
     }
@@ -609,6 +763,9 @@ static int run_cmd(Sess* s, char* line) {
         return 0;
     }
     if (!strcmp(c, "press") || !strcmp(c, "hold") || !strcmp(c, "stick")) return cmd_pad(s, argc, argv);
+    if (!strcmp(c, "buttons")) return cmd_buttons(s, argc, argv);
+    if (!strcmp(c, "pad")) return cmd_padtype(s, x);
+    if (!strcmp(c, "screenshot")) return cmd_screenshot(s, x);
     if (!strcmp(c, "tail")) {
         bool follow = x && !strcmp(x, "-f");
         if (follow) x = argc > 2 ? argv[2] : NULL;
@@ -761,9 +918,10 @@ static void session(Slot* slot) {
             break;
         case WOLFSSH_SESSION_EXEC: {
             char cmd[512];
-            snprintf(cmd, sizeof(cmd), "%s", wolfSSH_GetSessionCommand(ssh));
+            int len = snprintf(cmd, sizeof(cmd), "%s", wolfSSH_GetSessionCommand(ssh));
             say("%s: exec %s", slot->peer, cmd);
-            status = run_cmd(&s, cmd);
+            if (len < (int)sizeof(cmd)) status = run_cmd(&s, cmd);
+            else { out(&s, "the command is too long\n"); status = 1; }    /* cut short it could name another file */
             break;
         }
         default:

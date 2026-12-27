@@ -97,16 +97,26 @@ Paths are SD card paths: `/switch/...` is `sdmc:/switch/...`.
 | `launch <nro> [arg]` | start that homebrew when the session closes; sshd exits (app only) |
 | `press <buttons>...` | tap buttons on a virtual controller: `press A`, `press L+R`, `press DOWN DOWN A` |
 | `hold <buttons> <time>` | hold them: `hold R 5s` |
-| `stick <left\|right> <direction> [time]` | push a stick: `stick left up 500ms` |
+| `stick <left\|right> <direction> [time]` | push a stick: `stick left up 500ms`, or in percent, right and up: `stick right 70,-30 1s` |
+| `buttons [time]` | show what the connected controllers send, with the codes that `press` and `hold` also take |
+| `pad off` | remove the virtual controller now |
+| `screenshot` | press Capture and send the picture, which is then deleted from the album: `ssh -p 2222 switch@<console IP> screenshot > screen.jpg`. Captures must be saved to the SD card |
 | `help`, `exit` | |
 
 You can also run one command without a session, for example
 `ssh -p 2222 switch@<console IP> ls /switch`.
 
-**`press`, `hold` and `stick`** add a virtual Pro Controller, which stays until it has been
+**`press`, `hold` and `stick`** add a virtual Switch 2 Pro Controller, which stays until it has been
 unused for a minute. Commands in different connections use the same one, so one can hold a
 button while another presses more. Ctrl-C lets go. Do not use this in online games:
 automated input can get a console banned.
+
+The buttons are A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LS RS HOME CAPTURE C, and
+LSL LSR RSL RSR for the Joy-Cons' side buttons. GL and GR have no name yet, because their
+codes are not known.
+
+**`screenshot`** shows the HOME Menu, games and homebrew, but not what the system itself
+leaves out of captures, such as the GameChat menu.
 
 **`launch`** hands the console over to another NRO through the homebrew loader:
 `launch /switch/myapp/myapp.nro`. sshd exits as soon as your session closes, and the
