@@ -1,0 +1,28 @@
+wolfSSH says "failure" for a file that does not exist. sshfs needs "no such file"
+to create one: https://github.com/shubshub/sshd-switch2/issues/3
+--- a/wolfsftp.c
++++ b/wolfsftp.c
+@@ -23,6 +23,7 @@
+     #include <config.h>
+ #endif
+ #define _CRT_SECURE_NO_WARNINGS
++#include <errno.h>
+ #include <wolfssh/wolfsftp.h>
+ 
+ #ifdef WOLFSSH_SFTP
+@@ -6047,6 +6048,7 @@
+         WMEMSET((byte*)&atr, 0, sizeof(WS_SFTP_FILEATRB));
+         if (SFTP_GetAttributes(ssh->fs, name, &atr, 0, ssh->ctx->heap)
+             != WS_SUCCESS) {
++            if (errno == ENOENT) statusType = WOLFSSH_FTP_NOFILE;
+             WLOG(WS_LOG_SFTP, "Unable to get stat of file/directory");
+             if (wolfSSH_SFTP_CreateStatus(ssh, WOLFSSH_FTP_FAILURE, reqId,
+                     ser, "English", NULL, &outSz) != WS_SIZE_ONLY) {
+@@ -6141,6 +6143,7 @@
+         if ((ret = SFTP_GetAttributes(ssh->fs, name, &atr, 1, ssh->ctx->heap))
+                 != WS_SUCCESS) {
+             /* tell peer that was not ok */
++            if (errno == ENOENT) statusType = WOLFSSH_FTP_NOFILE;
+             WLOG(WS_LOG_SFTP, "Unable to get lstat of file/directory");
+             if (wolfSSH_SFTP_CreateStatus(ssh, WOLFSSH_FTP_FAILURE, reqId,
+                     ser, "English", NULL, &outSz) != WS_SIZE_ONLY) {

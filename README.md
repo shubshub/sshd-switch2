@@ -84,6 +84,16 @@ sftp -P 2222 switch@<console IP>
 
 Paths are SD card paths: `/switch/...` is `sdmc:/switch/...`.
 
+Or mount the SD card as a folder:
+
+```
+sshfs -p 2222 -o uid=$(id -u),gid=$(id -g) switch@<console IP>:/ ~/switch2
+```
+
+The console refuses to replace or delete a file that any program still has open. If that
+happens right after writing it, a virus scanner or preview on the PC is often why: try again.
+File times and permissions cannot be set; the console keeps its own.
+
 ### The built-in shell
 
 `ssh` gives you a small shell, not a full one:

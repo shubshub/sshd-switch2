@@ -17,6 +17,7 @@ builds the two libraries.
 
 Both libraries are git submodules of this repository, pinned to those commits: clone
 with `git clone --recursive`, or run `git submodule update --init` in a clone.
+`wolf.mk` applies `patches/` to a copy of wolfSSH, so the build needs `patch`.
 
 - **libkaihen**, for the plugin only. ounce-devkit installs it.
 

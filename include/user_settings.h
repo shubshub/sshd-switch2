@@ -63,5 +63,6 @@ int sshd_rand_seed(unsigned char* out, unsigned int sz);
 #define WOLFSSH_NO_AGENT
 #define DEFAULT_WINDOW_SZ (1024 * 1024)
 #define WOLFSSH_MAX_SFTP_RW 65536
+#define HAVE_FUTIMENS              /* main.c has one: times on an open file */
 
 #endif

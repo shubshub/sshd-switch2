@@ -13,8 +13,11 @@
 #include <strings.h>
 #include <malloc.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <reent.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -120,9 +123,92 @@ int sshd_rand_seed(unsigned char* out, unsigned int sz) {
     return 0;
 }
 
-/* SFTP setstat calls these; the SD card (FAT/exFAT) has no owners. */
+/* SFTP setstat calls these. The SD card (FAT/exFAT) has no owners or modes, and
+   the Switch cannot set a file's times: say yes, so that cp -p, touch and
+   file managers do not report a failure for a file that was written. */
 int chown(const char* p, uid_t u, gid_t g) { (void)p; (void)u; (void)g; return 0; }
 int fchown(int fd, uid_t u, gid_t g) { (void)fd; (void)u; (void)g; return 0; }
+int chmod(const char* p, mode_t m) { struct stat st; (void)m; return stat(p, &st); }
+int fchmod(int fd, mode_t m) { (void)fd; (void)m; return 0; }
+int utimes(const char* p, const struct timeval t[2]) { struct stat st; (void)t; return stat(p, &st); }
+int futimens(int fd, const struct timespec t[2]) { (void)fd; (void)t; return 0; }
+
+/* ---- stat of files open for writing ------------------------------------ */
+
+/* stat() opens the file to get its size, which the Switch refuses while the
+   file is open for writing. sshfs asks for exactly that after each open, and
+   fails the open if it gets no answer. So these replace newlib's open, close,
+   stat and lstat: they remember what is open for writing and ask its handle. */
+typedef struct OpenFile { struct OpenFile* next; int fd; char path[]; } OpenFile;
+static OpenFile* g_writing;
+static Mutex g_writing_lock;
+
+int open(const char* path, int flags, ...) {
+    va_list ap;
+    va_start(ap, flags);
+    int mode = (flags & O_CREAT) ? va_arg(ap, int) : 0;
+    va_end(ap);
+    int fd = _open_r(_REENT, path, flags, mode);
+    if (fd < 0 || (flags & O_ACCMODE) == O_RDONLY) return fd;
+    OpenFile* f = malloc(sizeof *f + strlen(path) + 1);
+    if (f) {
+        f->fd = fd;
+        strcpy(f->path, path);
+        mutexLock(&g_writing_lock);
+        f->next = g_writing;
+        g_writing = f;
+        mutexUnlock(&g_writing_lock);
+    }
+    return fd;
+}
+
+int close(int fd) {
+    OpenFile* f = NULL;
+    mutexLock(&g_writing_lock);
+    for (OpenFile** p = &g_writing; *p; p = &(*p)->next)
+        if ((*p)->fd == fd) { f = *p; *p = f->next; break; }
+    mutexUnlock(&g_writing_lock);
+    free(f);
+    return _close_r(_REENT, fd);
+}
+
+int stat(const char* path, struct stat* st) {
+    int r = _stat_r(_REENT, path, st), e = errno;
+    if (r == 0) return 0;
+    mutexLock(&g_writing_lock);  /* held for fstat, so that nobody closes fd */
+    for (OpenFile* f = g_writing; f; f = f->next)
+        if (!strcasecmp(f->path, path)) { r = fstat(f->fd, st); e = errno; break; }
+    mutexUnlock(&g_writing_lock);
+    errno = e;
+    return r;
+}
+
+int lstat(const char* path, struct stat* st) { return stat(path, st); }  /* no links on FAT */
+
+/* The Switch refuses to rename over a file that exists, which is how editors
+   and file managers save. The old file steps aside, and goes only once the new
+   one has its name. */
+int rename(const char* from, const char* to) {
+    int r = _rename_r(_REENT, from, to), e = errno;
+    struct stat a, b;
+    if (r == 0) return 0;
+    if (strcasecmp(from, to) && !stat(from, &a) && !stat(to, &b) && S_ISREG(a.st_mode) && S_ISREG(b.st_mode)) {
+        size_t n = strlen(to) + sizeof(".sshd-old");
+        char* old = malloc(n);
+        if (old) {
+            snprintf(old, n, "%s.sshd-old", to);
+            if (_rename_r(_REENT, to, old) == 0) {
+                r = _rename_r(_REENT, from, to);
+                e = errno;
+                if (r == 0) unlink(old);
+                else _rename_r(_REENT, old, to);
+            }
+            free(old);
+        }
+    }
+    errno = e;
+    return r;
+}
 
 /* ---- host key ---------------------------------------------------------- */
 

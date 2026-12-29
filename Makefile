@@ -45,7 +45,7 @@ INCLUDES	:=	include lib/wolfssl lib/wolfssh
 #ROMFS	:=	romfs
 APP_TITLE	:=	sshd
 APP_AUTHOR	:=	switch2recomptest
-APP_VERSION	:=	1.0.1
+APP_VERSION	:=	1.1.0
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -207,7 +207,7 @@ $(OUTPUT).nso	:	$(OUTPUT).elf
 
 endif
 
-$(OUTPUT).elf	:	$(OFILES)
+$(OUTPUT).elf	:	$(OFILES) $(TOPDIR)/libwolf/lib/libwolf.a
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 

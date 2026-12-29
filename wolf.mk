@@ -18,5 +18,11 @@ CFLAGS := $(SWITCH2_CPU) -mtp=soft -fPIE -O2 -ffunction-sections -fdata-sections
 libwolf/lib/libwolf.a: $(OBJS)
 	@mkdir -p $(@D) && rm -f $@ && $(AR) rcs $@ $^ && echo "built ... $@"
 
+build-wolf/wolfssh/src/wolfsftp.o: build-wolf/wolfsftp.c include/user_settings.h
+	@mkdir -p $(@D) && echo $(notdir $<) && $(CC) $(CFLAGS) -c $< -o $@
+
+build-wolf/wolfsftp.c: lib/wolfssh/src/wolfsftp.c patches/wolfsftp-no-such-file.patch
+	@mkdir -p $(@D) && patch -s -o $@ $^ || { rm -f $@; exit 1; }
+
 build-wolf/%.o: lib/%.c include/user_settings.h
 	@mkdir -p $(@D) && echo $(notdir $<) && $(CC) $(CFLAGS) -c $< -o $@
